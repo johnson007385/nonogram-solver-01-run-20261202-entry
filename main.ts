@@ -509,16 +509,20 @@ function probeLine(puzzle, grid, br) {
 
 function search(puzzle, grid) {
   // Iterative DFS with an explicit stack to avoid recursion depth issues.
-  const stack = [{ grid, tried: 0, branches: null, depth: 0 }];
+  // Each frame carries the dirty lines its branch changed, so settling a
+  // child re-solves only the lines its assignment touched (the parent was
+  // already at a fixed point): a full propagate per node would cost ~130
+  // line solves, a dirty one ~2-10.
+  const { width: W, height: H } = puzzle;
+  const stack = [{ grid, tried: 0, branches: null, depth: 0, dr: null, dc: null }];
   while (stack.length > 0) {
     const frame = stack[stack.length - 1];
     if (frame.tried === 0) {
-      let status = propagate(puzzle, frame.grid);
+      let status = propagate(puzzle, frame.grid, frame.dr, frame.dc);
       if (status === 'stuck' && frame.depth <= 4) {
         const br0 = branchLine(puzzle, frame.grid);
         if (br0 && br0.unk <= 24) {
-          status = probeLine(puzzle, frame.grid, br0);
-          if (status === 'stuck') status = propagate(puzzle, frame.grid);
+          status = probeLine(puzzle, frame.grid, br0); // propagates itself when it moves
         }
       }
       if (status === 'solved') return { solved: true, grid: frame.grid };
@@ -546,14 +550,49 @@ function search(puzzle, grid) {
       } else {
         work += 10;
         const { frac } = fillFractions(lineBuf.subarray(0, len), clue);
+        // Crossing-line demand: for a cell of this line, how much does the
+        // line crossing it want it filled? (needed fills left over unknowns.)
+        // Combine the row and column evidence (independent-evidence product)
+        // and branch on the cell whose combined likelihood is most extreme,
+        // trying that likelier value first.
+        const otherDemand = new Float64Array(len);
+        if (br.isRow) {
+          for (let x = 0; x < W; x++) {
+            let need = 0;
+            let filled = 0;
+            let unk = 0;
+            for (let y = 0; y < H; y++) {
+              const c = frame.grid[y * W + x];
+              if (c === FILLED) filled++;
+              else if (c === UNKNOWN) unk++;
+            }
+            need = puzzle.cols[x].reduce((s, v) => s + v, 0);
+            otherDemand[x] = unk > 0 ? (need - filled) / unk : 0.5;
+          }
+        } else {
+          for (let y = 0; y < H; y++) {
+            let filled = 0;
+            let unk = 0;
+            for (let x = 0; x < W; x++) {
+              const c = frame.grid[y * W + x];
+              if (c === FILLED) filled++;
+              else if (c === UNKNOWN) unk++;
+            }
+            const need = puzzle.rows[y].reduce((s, v) => s + v, 0);
+            otherDemand[y] = unk > 0 ? (need - filled) / unk : 0.5;
+          }
+        }
         let cell = -1;
-        let bestD = Infinity;
+        let bestD = -1;
         let bestF = 0.5;
         for (let i = 0; i < len; i++) {
           const c = br.isRow ? br.idx * W + i : i * W + br.idx;
           if (frame.grid[c] !== UNKNOWN) continue;
-          const d = Math.abs(frac[i] - 0.5);
-          if (d < bestD) { bestD = d; cell = c; bestF = frac[i]; }
+          const pr = Math.min(0.99, Math.max(0.01, frac[i]));
+          const pc = Math.min(0.99, Math.max(0.01, otherDemand[i]));
+          const p = (pr * pc) / (pr * pc + (1 - pr) * (1 - pc));
+          const d = Math.abs(p - 0.5);
+          if (d > bestD) { bestD = d; cell = c; bestF = p; }
         }
         if (cell < 0) { stack.pop(); continue; }
         const order = bestF >= 0.5 ? [FILLED, EMPTY] : [EMPTY, FILLED];
@@ -565,17 +604,27 @@ function search(puzzle, grid) {
       const b = frame.branches[frame.tried - 1];
       frame.tried++;
       const g = frame.grid.slice();
+      let dr = null;
+      let dc = null;
       if (b.kind === 'line') {
         const { width: W } = puzzle;
         if (b.isRow) {
           for (let i = 0; i < b.place.length; i++) g[b.idx * W + i] = b.place[i];
+          dr = new Uint8Array(puzzle.height); // placed row is full; its columns changed
+          dc = new Uint8Array(puzzle.width).fill(1);
         } else {
           for (let i = 0; i < b.place.length; i++) g[i * W + b.idx] = b.place[i];
+          dr = new Uint8Array(puzzle.height).fill(1);
+          dc = new Uint8Array(puzzle.width);
         }
       } else {
         g[b.cell] = b.value;
+        dr = new Uint8Array(puzzle.height);
+        dc = new Uint8Array(puzzle.width);
+        dr[(b.cell / W) | 0] = 1;
+        dc[b.cell % W] = 1;
       }
-      stack.push({ grid: g, tried: 0, branches: null, depth: frame.depth + 1 });
+      stack.push({ grid: g, tried: 0, branches: null, depth: frame.depth + 1, dr, dc });
     } else {
       stack.pop();
     }
@@ -618,7 +667,7 @@ const totalCells = cells.reduce((s, v) => s + v, 0);
 for (let k = 0; k < puzzles.length; k++) {
   const { id, puzzle } = puzzles[k];
   const left = puzzles.length - k;
-  const share = Math.floor((remaining / left) * 2);
+  const share = Math.floor((remaining / left) * 1.5);
   const floorShare = Math.floor((TOTAL_WORK * cells[k]) / totalCells);
   const allowance = Math.min(remaining, Math.max(share, floorShare));
   const t0 = Date.now();
